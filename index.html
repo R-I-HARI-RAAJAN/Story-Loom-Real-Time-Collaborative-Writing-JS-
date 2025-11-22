@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Story Loom: Real-Time Collaborative Writing</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Use Inter font family -->
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f8f8f8;
+        }
+        .story-line {
+            transition: opacity 0.5s ease-out, transform 0.5s ease-out;
+            min-height: 2rem; /* Ensure stability */
+        }
+    </style>
+</head>
+<body class="min-h-screen flex items-center justify-center p-4">
+
+    <!-- Main Application Container -->
+    <div class="w-full max-w-3xl bg-white shadow-2xl rounded-xl p-6 md:p-10 border border-gray-100">
+        <header class="text-center mb-8">
+            <h1 class="text-4xl font-extrabold text-gray-800 tracking-tight">
+                The Story Loom
+            </h1>
+            <p id="user-info" class="text-sm text-gray-500 mt-1"></p>
+        </header>
+
+        <!-- Story Display Area -->
+        <div id="story-container" class="space-y-3 mb-8 h-80 overflow-y-auto p-4 bg-gray-50 rounded-lg border border-dashed border-gray-200 flex flex-col-reverse">
+            <!-- Story sentences will be inserted here (LIFO order using flex-col-reverse) -->
+            <p class="text-center text-gray-400 italic mt-auto">Start the story by typing the first sentence below...</p>
+        </div>
+
+        <!-- Input Form -->
+        <form id="sentence-form" class="mt-4">
+            <div class="flex flex-col md:flex-row space-y-3 md:space-y-0 md:space-x-3">
+                <input
+                    type="text"
+                    id="sentence-input"
+                    placeholder="Write the next sentence (e.g., 'The door creaked open, revealing nothing but darkness.')"
+                    required
+                    maxlength="140"
+                    class="flex-grow p-3 border-2 border-indigo-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 shadow-sm transition duration-150"
+                >
+                <button
+                    type="submit"
+                    id="submit-button"
+                    class="px-6 py-3 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 focus:outline-none focus:ring-4 focus:ring-indigo-500 focus:ring-opacity-50 transition duration-150 transform hover:scale-[1.01] disabled:bg-indigo-400 disabled:cursor-not-allowed"
+                >
+                    Add Sentence
+                </button>
+            </div>
+            <p id="error-message" class="text-red-600 text-sm mt-2 hidden">You must wait until your last sentence is visible before adding another.</p>
+        </form>
+
+        <footer class="mt-6 pt-4 border-t text-sm text-gray-400 text-center">
+            <p>Only the last 3 sentences are highly visible, encouraging focus on the present narrative.</p>
+        </footer>
+    </div>
+
+    <!-- Firebase SDK Imports (Module) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, 
+            signInAnonymously, 
+            signInWithCustomToken, 
+            onAuthStateChanged 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, 
+            collection, 
+            addDoc, 
+            query, 
+            orderBy, 
+            limit, 
+            onSnapshot, 
+            serverTimestamp,
+            Timestamp 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- Global Firebase and Application Variables ---
+        // Mandatory Global Variables provided by the Canvas Environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-story-app';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // Internal Variables
+        let db, auth;
+        let userId = null;
+        let lastUserSentenceTimestamp = null; // To enforce the "single sentence at a time" rule
+        const SENTENCE_LIMIT = 10; // How many sentences to display
+        const VISIBLE_COUNT = 3; // How many recent sentences are fully visible
+
+        // --- DOM Elements ---
+        const storyContainer = document.getElementById('story-container');
+        const sentenceForm = document.getElementById('sentence-form');
+        const sentenceInput = document.getElementById('sentence-input');
+        const submitButton = document.getElementById('submit-button');
+        const userInfo = document.getElementById('user-info');
+        const errorMessage = document.getElementById('error-message');
+
+        /**
+         * Converts Firebase Timestamp to a readable Date object.
+         * @param {Timestamp|Date} firebaseTimestamp 
+         * @returns {Date}
+         */
+        function toDate(firebaseTimestamp) {
+            if (firebaseTimestamp instanceof Timestamp) {
+                return firebaseTimestamp.toDate();
+            }
+            return new Date(); // Fallback
+        }
+
+        /**
+         * Renders the story based on the latest snapshot.
+         * @param {Array<Object>} sentences - Sorted array of sentence documents.
+         */
+        function renderStory(sentences) {
+            // Clear existing content, except for the placeholder message
+            storyContainer.innerHTML = ''; 
+
+            if (sentences.length === 0) {
+                 storyContainer.innerHTML = '<p class="text-center text-gray-400 italic mt-auto">Start the story by typing the first sentence below...</p>';
+                 return;
+            }
+
+            // 1. Check if the user's last sentence is visible (the most recent one)
+            const mostRecentSentence = sentences[0];
+            const isLastSentenceMine = mostRecentSentence && mostRecentSentence.userId === userId;
+            
+            // Disable input if the user just submitted the most recent sentence
+            submitButton.disabled = isLastSentenceMine;
+            sentenceInput.disabled = isLastSentenceMine;
+            if (isLastSentenceMine) {
+                errorMessage.classList.remove('hidden');
+            } else {
+                errorMessage.classList.add('hidden');
+            }
+
+
+            // 2. Render each sentence, applying fading styles
+            sentences.forEach((doc, index) => {
+                const sentence = doc.content;
+                const authorId = doc.userId;
+                const timestamp = toDate(doc.timestamp);
+                
+                const p = document.createElement('p');
+                p.classList.add('story-line', 'p-2', 'rounded-md', 'break-words', 'shadow-sm', 'relative');
+                
+                // Determine base visibility class
+                let baseVisibilityClass = 'text-gray-800 bg-white border border-gray-200';
+                let authorColor = 'text-gray-500';
+                
+                // Index-based fading (The primary fading mechanism)
+                if (index < VISIBLE_COUNT) {
+                    // Last 3 sentences: fully visible, prominent
+                    p.classList.add('font-medium', 'text-lg', 'transform', 'scale-100', 'opacity-100');
+                    p.style.opacity = 1;
+                    baseVisibilityClass = 'bg-indigo-50 border-indigo-200 shadow-md';
+                    authorColor = 'text-indigo-600';
+                } else {
+                    // Older sentences: progressively fade
+                    const fadeLevel = Math.min(1, (index - VISIBLE_COUNT + 1) / (SENTENCE_LIMIT - VISIBLE_COUNT));
+                    const opacity = 1 - (fadeLevel * 0.8); // Fade down to 20% opacity
+                    p.style.opacity = opacity;
+                    p.classList.add('text-base', 'transform', 'scale-[0.98]');
+                    baseVisibilityClass = 'bg-gray-100 border-gray-300';
+                    authorColor = 'text-gray-400';
+                }
+
+                p.classList.add(...baseVisibilityClass.split(' '));
+
+                // Highlight user's own sentences for easy tracking
+                if (authorId === userId) {
+                    p.classList.add('ring-2', 'ring-offset-2', 'ring-indigo-300');
+                    authorColor = 'text-indigo-800 font-bold';
+                }
+
+                // Add content
+                const contentSpan = document.createElement('span');
+                contentSpan.textContent = sentence + ' ';
+
+                const authorSpan = document.createElement('span');
+                authorSpan.textContent = `(${authorId.substring(0, 4)}...)`;
+                authorSpan.classList.add('text-xs', 'font-mono', ...authorColor.split(' '));
+
+                p.appendChild(contentSpan);
+                p.appendChild(authorSpan);
+                
+                storyContainer.appendChild(p);
+            });
+            
+            // Scroll to the bottom to see the newest content (optional due to flex-col-reverse)
+            // storyContainer.scrollTop = storyContainer.scrollHeight; 
+        }
+
+        /**
+         * Sets up the real-time listener for the story.
+         */
+        function setupRealtimeListener() {
+            if (!db) {
+                console.error("Firestore is not initialized.");
+                return;
+            }
+
+            const storyCollection = collection(db, `artifacts/${appId}/public/data/story_sentences`);
+            
+            // Query for the latest sentences, ordered by time, and limited
+            const q = query(
+                storyCollection, 
+                orderBy("timestamp", "desc"), 
+                limit(SENTENCE_LIMIT)
+            );
+
+            onSnapshot(q, (snapshot) => {
+                const sentences = [];
+                snapshot.forEach(doc => {
+                    sentences.push({ id: doc.id, ...doc.data() });
+                });
+                
+                renderStory(sentences);
+
+            }, (error) => {
+                console.error("Error listening to story updates: ", error);
+            });
+        }
+
+        /**
+         * Handles the form submission to add a new sentence.
+         */
+        async function handleFormSubmit(e) {
+            e.preventDefault();
+            if (!userId) {
+                console.error("User not authenticated.");
+                return;
+            }
+            
+            const content = sentenceInput.value.trim();
+            if (content.length === 0) return;
+
+            // Simple validation to ensure it looks like a sentence (starts with capital/ends with punctuation)
+            const sentenceRegex = /^[A-Z].*[.?!]$/;
+            
+            // Optional: You could enable this to strictly enforce the "sentence" rule.
+            // if (!sentenceRegex.test(content)) {
+            //     alert("Please write a complete sentence (start with a capital letter, end with punctuation).");
+            //     return;
+            // }
+
+            // Check if user is currently the last contributor (this check is also in renderStory)
+            if (submitButton.disabled) {
+                console.log("Cannot submit: Waiting for another user's turn.");
+                return;
+            }
+
+            submitButton.disabled = true;
+            sentenceInput.disabled = true;
+
+            try {
+                const storyCollection = collection(db, `artifacts/${appId}/public/data/story_sentences`);
+                
+                await addDoc(storyCollection, {
+                    content: content,
+                    userId: userId,
+                    timestamp: serverTimestamp() // Use server timestamp for consistency
+                });
+
+                sentenceInput.value = ''; // Clear input on success
+
+            } catch (error) {
+                console.error("Error adding sentence: ", error);
+                // Re-enable on error
+                submitButton.disabled = false;
+                sentenceInput.disabled = false;
+            }
+        }
+
+        /**
+         * Initializes Firebase and authenticates the user.
+         */
+        async function initializeAppAndAuth() {
+            try {
+                // Initialize Firebase
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                // Set debug logging for Firestore
+                setLogLevel('error'); // Set to 'debug' if troubleshooting
+
+                // Sign in with custom token or anonymously
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // Wait for auth state change to get the final userId
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        userInfo.textContent = `User ID: ${userId}`;
+                        
+                        // Proceed to setup real-time listener after auth is ready
+                        setupRealtimeListener();
+                        
+                        // Attach form handler
+                        sentenceForm.addEventListener('submit', handleFormSubmit);
+
+                    } else {
+                        console.error("Authentication failed.");
+                    }
+                });
+                
+            } catch (error) {
+                console.error("Firebase Initialization Error: ", error);
+                userInfo.textContent = "Error initializing application.";
+            }
+        }
+
+        // Start the application
+        initializeAppAndAuth();
+
+    </script>
+</body>
+</html>
